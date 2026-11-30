@@ -596,7 +596,10 @@ pub fn init(config: ParallaxConfig) {
 /// 4. Built-in defaults
 pub fn load(path: Option<&std::path::Path>) -> Result<ParallaxConfig, confique::Error> {
     if let Some(p) = path {
-        return ParallaxConfig::builder().file(p).load();
+        // An explicitly named file must exist: `builder().file()` would
+        // silently skip a missing one and run with the defaults.
+        let layer = confique::File::new(p)?.required().load()?;
+        return ParallaxConfig::builder().preloaded(layer).load();
     }
 
     let cwd_config = std::path::Path::new(".parallax.toml");
@@ -651,5 +654,16 @@ mod tests {
         assert!(template.contains("mismatch"));
         assert!(template.contains("max_seed_occurrences"));
         assert!(template.contains("min_identity"));
+    }
+
+    #[test]
+    fn named_config_file_is_applied_and_must_exist() {
+        let path = std::env::temp_dir().join(format!("parallax-cfg-{}.toml", std::process::id()));
+        std::fs::write(&path, "[chaining]\nmax_bridge = 7\n").unwrap();
+        let config = load(Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(config.unwrap().chaining.max_bridge, 7);
+
+        assert!(load(Some(std::path::Path::new("/no/such/parallax.toml"))).is_err());
     }
 }
