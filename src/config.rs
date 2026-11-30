@@ -451,10 +451,11 @@ pub struct ChainingConfig {
     #[config(default = 2000)]
     pub gap_align_max: usize,
 
-    /// Largest read gap or diagonal shift (bp) between consecutive seeds on
-    /// the same locus that is bridged by gap alignment within one record;
-    /// anything larger is emitted as separate records.  Extra copies of a
-    /// tandem expansion within this distance are emitted as an insertion.
+    /// Largest diagonal shift (bp) between consecutive seeds on the same
+    /// locus that is bridged by gap alignment within one record; a larger
+    /// indel is emitted as separate records.  (Read gaps are bridged up to
+    /// `gap_align_max`.)  Extra copies of a tandem expansion within this
+    /// distance are emitted as an insertion.
     #[config(default = 120)]
     pub max_bridge: usize,
 

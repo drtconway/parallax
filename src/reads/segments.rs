@@ -627,7 +627,8 @@ pub fn alignment_bits(cigar: &[Op], cfg: &ChainingConfig) -> f64 {
 /// improves the penalised score.
 ///
 /// Edge types in the result say how the chain is emitted: consecutive seeds
-/// on the same locus within `max_bridge` are a `Continuation`, a large
+/// on the same locus separated by at most `gap_align_max` read bases and a
+/// diagonal shift of at most `max_bridge` are a `Continuation`, a large
 /// backward reference jump is a `Repeat`, and anything else is an `SvBreak`.
 pub fn chain_bits<S, F>(
     seeds: &[S],
@@ -682,10 +683,11 @@ impl BitsChainer {
         let (score, chain) = self.explain(&everything, f64::NEG_INFINITY, cfg, &mut gap_bits)?;
         self.best = Some((score, chain.clone()));
 
-        let chain = inline_tandem_copies(&chain, &self.ext, cfg.max_bridge as i64);
+        let (max_gap, max_bridge) = (cfg.gap_align_max as i64, cfg.max_bridge as i64);
+        let chain = inline_tandem_copies(&chain, &self.ext, max_gap, max_bridge);
         let edge_type = chain
             .windows(2)
-            .map(|w| bits_edge_type(&self.ext[w[0]], &self.ext[w[1]], cfg.max_bridge as i64))
+            .map(|w| bits_edge_type(&self.ext[w[0]], &self.ext[w[1]], max_gap, max_bridge))
             .collect();
         Some(SegmentChain {
             score,
@@ -1056,7 +1058,12 @@ fn gap_bits_bound(read_gap: i64, ref_gap: i64, cfg: &ChainingConfig) -> f64 {
 /// insertion, by the gap aligner; otherwise the copies are kept and emitted
 /// as their own records, and no read bases go missing from the output.  This
 /// shapes the output only; the chain's score is unchanged.
-fn inline_tandem_copies(chain: &[usize], ext: &[Extended], max_bridge: i64) -> Vec<usize> {
+fn inline_tandem_copies(
+    chain: &[usize],
+    ext: &[Extended],
+    max_gap: i64,
+    max_bridge: i64,
+) -> Vec<usize> {
     let is_copy = |lhs: &Extended, rhs: &Extended| {
         if lhs.chrom_id != rhs.chrom_id || lhs.is_reverse != rhs.is_reverse {
             return false;
@@ -1082,16 +1089,20 @@ fn inline_tandem_copies(chain: &[usize], ext: &[Extended], max_bridge: i64) -> V
         }
         let bridged = next > i + 1
             && next < chain.len()
-            && bits_edge_type(lhs, &ext[chain[next]], max_bridge) == EdgeType::Continuation;
+            && bits_edge_type(lhs, &ext[chain[next]], max_gap, max_bridge)
+                == EdgeType::Continuation;
         i = if bridged { next } else { i + 1 };
     }
     kept
 }
 
 /// How consecutive chain seeds are emitted: within one record across a
-/// bridgeable gap on the same locus, otherwise as a split.  Uses the extended
-/// bounds, as the DP and `compute_chain_bounds` do.
-fn bits_edge_type(lhs: &Extended, rhs: &Extended, max_bridge: i64) -> EdgeType {
+/// bridgeable gap on the same locus, otherwise as a split.  A gap is
+/// bridgeable if its read length is at most `max_gap` (the longest gap the DP
+/// scores by aligning it) and it shifts the diagonal by at most `max_bridge`
+/// (a larger indel is emitted as a split).  Uses the extended bounds, as the
+/// DP and `compute_chain_bounds` do.
+fn bits_edge_type(lhs: &Extended, rhs: &Extended, max_gap: i64, max_bridge: i64) -> EdgeType {
     if lhs.chrom_id != rhs.chrom_id || lhs.is_reverse != rhs.is_reverse {
         return EdgeType::SvBreak;
     }
@@ -1099,7 +1110,7 @@ fn bits_edge_type(lhs: &Extended, rhs: &Extended, max_bridge: i64) -> EdgeType {
     let ref_gap = if lhs.is_reverse { lhs.exit - rhs.entry } else { rhs.entry - lhs.exit };
     if ref_gap < -(rhs.read_end - rhs.read_start) {
         EdgeType::Repeat
-    } else if read_gap > max_bridge || (ref_gap - read_gap).abs() > max_bridge {
+    } else if read_gap > max_gap || (ref_gap - read_gap).abs() > max_bridge {
         EdgeType::SvBreak
     } else {
         EdgeType::Continuation
@@ -2279,6 +2290,35 @@ mod tests {
         // ...but the gap needing the long deletion could never win, so it is
         // never aligned.
         assert_eq!(aligned, vec![(100, 160)]);
+    }
+
+    #[test]
+    fn bits_long_seedless_gap_bridged_but_large_indel_split() {
+        let k = 20;
+        let edges = |atoms: Vec<AtomicSeed>| {
+            let collection = SeedCollection::new(k, atoms);
+            let compounds = collection.compound_seeds();
+            let cfg = ChainingConfig::builder().load().unwrap();
+            chain_bits(&compounds, k, &cfg, |_, _, _, _, _, _| None).unwrap().edge_type
+        };
+
+        // A 300 bp seedless gap on one diagonal, longer than max_bridge but
+        // within gap_align_max, stays in one record.
+        let mut atoms = vec![];
+        for r in (0..100).step_by(20).chain((400..500).step_by(20)) {
+            atoms.push(make_seed(r, 1000 + r, 0, k));
+        }
+        assert_eq!(edges(atoms), vec![EdgeType::Continuation]);
+
+        // A 300 bp deletion, a diagonal shift beyond max_bridge, is split.
+        let mut atoms = vec![];
+        for r in (0..100).step_by(20) {
+            atoms.push(make_seed(r, 1000 + r, 0, k));
+        }
+        for r in (100..200).step_by(20) {
+            atoms.push(make_seed(r, 1300 + r, 0, k));
+        }
+        assert_eq!(edges(atoms), vec![EdgeType::SvBreak]);
     }
 
     /// MAPQ of each record of the best explanation of `atoms`, with gaps
