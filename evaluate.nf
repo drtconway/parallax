@@ -12,6 +12,9 @@
 // sample/reference/aligner in ${outdir}/vcf, plus a copy normalised with
 // bcftools norm (left-aligned indels, multiallelics split) for comparisons.
 // Structural variants are called with Sniffles2 (nf-core module) into ${outdir}/sv.
+// For each sample/reference the calls made only from minimap2's alignments, only
+// from parallax's, and from both are written to ${outdir}/vcf_diff (Clair3, exact
+// match by bcftools isec) and ${outdir}/sv_diff (Sniffles2, matched by truvari bench).
 //
 //   nextflow run evaluate.nf -profile slurm,singularity --samplesheet reads.csv \
 //       --hg38 hg38.fa --chm13 chm13v2.fa [--hg38_index dir] [--chm13_index dir] \
@@ -29,6 +32,7 @@ nextflow.enable.dsl = 2
 include { CLAIR3 } from './modules/nf-core/clair3/main'
 include { BCFTOOLS_NORM } from './modules/nf-core/bcftools/norm/main'
 include { SNIFFLES } from './modules/nf-core/sniffles/main'
+include { TRUVARI_BENCH } from './modules/nf-core/truvari/bench/main'
 
 // ─── Parameters ────────────────────────────────────────────────────────────
 params.samplesheet      = null
@@ -483,6 +487,45 @@ process PILEUP {
     """
 }
 
+// Small variants called from only one aligner's alignments, and those called
+// from both: the normalised Clair3 PASS calls matched exactly on position, REF
+// and ALT (genotypes are not compared).  shared.minimap2 and shared.parallax
+// hold the shared calls as each VCF records them.
+process VCF_DIFF {
+    tag "${meta.id}.${meta.ref}"
+    label 'small'
+    // The bcftools image of the nf-core bcftools/norm module
+    container "${workflow.containerEngine in ['singularity', 'apptainer']
+        ? 'https://community-cr-prod.seqera.io/docker/registry/v2/blobs/sha256/91/914b9b38bbfa22c458ceee6c578fd3d70ee1bffc33d3a064b0663ed4944e7872/data'
+        : 'community.wave.seqera.io/library/bcftools_htslib:1.25--130aa7603bf3bf5c'}"
+    publishDir "${params.outdir}/vcf_diff", mode: 'copy'
+
+    input:
+    tuple val(meta), path(mm2_vcf), path(mm2_tbi), path(plx_vcf), path(plx_tbi)
+
+    output:
+    tuple val(meta), path("${prefix}.*.vcf.gz"), path("${prefix}.*.vcf.gz.tbi"), emit: vcfs
+
+    script:
+    prefix = "${meta.id}.${meta.ref}${isTrue(params.clair3_supplementary) ? '.supp' : ''}"
+    """
+    bcftools isec -f PASS -O z -W=tbi -p isec ${mm2_vcf} ${plx_vcf}
+    for pair in 0000:minimap2_only 0001:parallax_only 0002:shared.minimap2 0003:shared.parallax; do
+        mv isec/\${pair%%:*}.vcf.gz     ${prefix}.\${pair#*:}.vcf.gz
+        mv isec/\${pair%%:*}.vcf.gz.tbi ${prefix}.\${pair#*:}.vcf.gz.tbi
+    done
+    """
+
+    stub:
+    prefix = "${meta.id}.${meta.ref}${isTrue(params.clair3_supplementary) ? '.supp' : ''}"
+    """
+    for name in minimap2_only parallax_only shared.minimap2 shared.parallax; do
+        echo -n | gzip > ${prefix}.\${name}.vcf.gz
+        touch ${prefix}.\${name}.vcf.gz.tbi
+    done
+    """
+}
+
 process REPORT {
     label 'metrics'
     publishDir "${params.outdir}", mode: 'copy'
@@ -693,6 +736,19 @@ workflow {
                 fasta: [ [ id: ref_id ], fa ]
             }
         BCFTOOLS_NORM(norm_in.vcf, norm_in.fasta)
+
+        // Calls made from only one aligner's alignments, per sample/reference
+        norm_by_aligner = BCFTOOLS_NORM.out.vcf.join(BCFTOOLS_NORM.out.index)
+            .map { meta, vcf, tbi -> [ [ meta.id, meta.ref ], meta, vcf, tbi ] }
+            .branch { _key, meta, _vcf, _tbi ->
+                minimap2: meta.aligner == 'minimap2'
+                parallax: meta.aligner == 'parallax'
+            }
+        VCF_DIFF(
+            norm_by_aligner.minimap2.join(norm_by_aligner.parallax)
+                .map { _key, meta, mm2_vcf, mm2_tbi, _plx_meta, plx_vcf, plx_tbi ->
+                    [ meta.subMap('id', 'ref'), mm2_vcf, mm2_tbi, plx_vcf, plx_tbi ]
+                })
     }
 
     // ── Structural variant calling (Sniffles2), which unlike Clair3 uses the
@@ -711,6 +767,28 @@ workflow {
                 tandem: [ [ id: ref_id ], bed ]
             }
         SNIFFLES(sniffles_in.bam, sniffles_in.fasta, sniffles_in.tandem, true, false)
+
+        // SVs called from only one aligner's alignments, per sample/reference.
+        // minimap2's calls are truvari's base and parallax's its comparison, so
+        // its false negatives are minimap2-only calls and false positives
+        // parallax-only (renamed so on publishing).
+        sv_by_aligner = SNIFFLES.out.vcf.join(SNIFFLES.out.tbi)
+            .map { meta, vcf, tbi -> [ [ meta.id, meta.ref ], meta, vcf, tbi ] }
+            .branch { _key, meta, _vcf, _tbi ->
+                minimap2: meta.aligner == 'minimap2'
+                parallax: meta.aligner == 'parallax'
+            }
+        truvari_in = sv_by_aligner.minimap2.join(sv_by_aligner.parallax)
+            .map { _key, meta, mm2_vcf, mm2_tbi, _plx_meta, plx_vcf, plx_tbi ->
+                [ meta.ref, meta.subMap('id', 'ref'), plx_vcf, plx_tbi, mm2_vcf, mm2_tbi ]
+            }
+            .combine(ref_ch, by: 0)
+            .multiMap { ref_id, meta, plx_vcf, plx_tbi, mm2_vcf, mm2_tbi, fa, fai ->
+                vcf: [ meta, plx_vcf, plx_tbi, mm2_vcf, mm2_tbi, [] ]   // no region BED
+                fasta: [ [ id: ref_id ], fa ]
+                fai: [ [ id: ref_id ], fai ]
+            }
+        TRUVARI_BENCH(truvari_in.vcf, truvari_in.fasta, truvari_in.fai)
     }
 
     // ── Report ──
