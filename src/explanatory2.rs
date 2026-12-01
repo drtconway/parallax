@@ -466,10 +466,14 @@ impl<'a> Aligner<'a> for ExplanatoryAligner<'a> {
                 }
 
                 let n = segments.len();
+                // Segment 0 is written soft-clipped (not supplementary), the rest hard-clipped.
                 let alts: Vec<String> = segments
                     .iter()
                     .zip(&mapqs)
-                    .map(|(seg, &mapq)| seg.sa_tag_value(query_len as u32, mapq, self.reference))
+                    .enumerate()
+                    .map(|(i, (seg, &mapq))| {
+                        seg.sa_tag_value(query_len as u32, mapq, i == 0, self.reference)
+                    })
                     .collect();
 
                 for (seg_num, seg) in segments.iter().enumerate() {
@@ -730,32 +734,33 @@ impl AlignedSegment {
         is_secondary: bool,
         _reference: &InMemoryReference,
     ) -> RecordBuf {
-        let read_length = query.len() as u32;
-        let left_clip = if self.is_reverse {
-            read_length - self.read_end
-        } else {
-            self.read_start
-        } as usize;
-        let right_clip = if self.is_reverse {
-            self.read_start
-        } else {
-            read_length - self.read_end
-        } as usize;
+        let (left_clip, right_clip) = self.clips(query.len() as u32);
+        let (left_clip, right_clip) = (left_clip as usize, right_clip as usize);
 
+        // A supplementary record holds only its aligned bases, hard-clipped;
+        // the others hold the whole read, soft-clipped, so that the primary
+        // carries the read's full sequence as the SAM spec requires (tools
+        // such as Sniffles take clipped and inserted bases from it).
+        let clip_kind = if is_supplementary { Kind::HardClip } else { Kind::SoftClip };
         let mut cigar_ops: Vec<Op> = Vec::with_capacity(self.alignment.cigar.len() + 2);
         if left_clip > 0 {
-            cigar_ops.push(Op::new(Kind::HardClip, left_clip));
+            cigar_ops.push(Op::new(clip_kind, left_clip));
         }
         cigar_ops.extend_from_slice(&self.alignment.cigar);
         if right_clip > 0 {
-            cigar_ops.push(Op::new(Kind::HardClip, right_clip));
+            cigar_ops.push(Op::new(clip_kind, right_clip));
         }
         let cigar: Cigar = cigar_ops.into_iter().collect();
 
         // SEQ is always taken from the forward-strand query slice.
         // For reverse-strand records IGV RC's the SEQ to compare against the ref.
-        let seq_slice = &query[self.read_start as usize..self.read_end as usize];
-        let qual_slice = &qual[self.read_start as usize..self.read_end as usize];
+        let (seq_start, seq_end) = if is_supplementary {
+            (self.read_start as usize, self.read_end as usize)
+        } else {
+            (0, query.len())
+        };
+        let seq_slice = &query[seq_start..seq_end];
+        let qual_slice = &qual[seq_start..seq_end];
         let mut seq_buf: Option<Vec<u8>> = None;
         let mut qual_buf: Option<Vec<u8>> = None;
         let (out_seq, out_qual): (&[u8], &[u8]) = if self.is_reverse {
@@ -870,14 +875,34 @@ impl AlignedSegment {
         self.alignment.validate(ref_slice, &query_slice, 0)
     }
 
-    pub fn sa_tag_value(&self, read_length: u32, mapq: u8, reference: &InMemoryReference) -> String {
+    /// The (leading, trailing) clip lengths in the record's orientation: the
+    /// reference-forward one, in which a reverse-strand segment's read is
+    /// reverse complemented.
+    fn clips(&self, read_length: u32) -> (u32, u32) {
+        if self.is_reverse {
+            (read_length - self.read_end, self.read_start)
+        } else {
+            (self.read_start, read_length - self.read_end)
+        }
+    }
+
+    /// This segment's entry in the SA tag of the read's other records:
+    /// 1-based position, strand, and CIGAR as its own record has it (soft
+    /// clips for the primary, hard for a supplementary).
+    pub fn sa_tag_value(
+        &self,
+        read_length: u32,
+        mapq: u8,
+        soft_clip: bool,
+        reference: &InMemoryReference,
+    ) -> String {
         let chrom = reference.chrom_name(self.chrom_id as usize);
-        let cigar = self.summary_cigar_string(read_length, false);
+        let cigar = self.summary_cigar_string(read_length, soft_clip);
         let nm = self.alignment.edit_distance();
         format!(
             "{},{},{},{},{},{}",
             chrom,
-            self.ref_start,
+            self.ref_start + 1,
             if self.is_reverse { "-" } else { "+" },
             cigar,
             mapq,
@@ -885,43 +910,31 @@ impl AlignedSegment {
         )
     }
 
-    pub fn cigar_string(&self, read_length: u32, soft_clip: bool) -> String {
+    /// `cigar` with this segment's clips, in the record's orientation.
+    fn clipped_cigar_string(&self, read_length: u32, soft_clip: bool, cigar: String) -> String {
         let clip_char = if soft_clip { 'S' } else { 'H' };
+        let (left, right) = self.clips(read_length);
         let mut parts = vec![];
-        if self.read_start > 0 {
-            parts.push(format!("{}{}", self.read_start, clip_char));
+        if left > 0 {
+            parts.push(format!("{}{}", left, clip_char));
         }
-        parts.push(self.alignment.cigar_string());
-        if self.read_end < read_length {
-            parts.push(format!("{}{}", read_length - self.read_end, clip_char));
+        parts.push(cigar);
+        if right > 0 {
+            parts.push(format!("{}{}", right, clip_char));
         }
         parts.join("")
+    }
+
+    pub fn cigar_string(&self, read_length: u32, soft_clip: bool) -> String {
+        self.clipped_cigar_string(read_length, soft_clip, self.alignment.cigar_string())
     }
 
     pub fn basic_cigar_string(&self, read_length: u32, soft_clip: bool) -> String {
-        let clip_char = if soft_clip { 'S' } else { 'H' };
-        let mut parts = vec![];
-        if self.read_start > 0 {
-            parts.push(format!("{}{}", self.read_start, clip_char));
-        }
-        parts.push(self.alignment.basic_cigar_string());
-        if self.read_end < read_length {
-            parts.push(format!("{}{}", read_length - self.read_end, clip_char));
-        }
-        parts.join("")
+        self.clipped_cigar_string(read_length, soft_clip, self.alignment.basic_cigar_string())
     }
 
     pub fn summary_cigar_string(&self, read_length: u32, soft_clip: bool) -> String {
-        let clip_char = if soft_clip { 'S' } else { 'H' };
-        let mut parts = vec![];
-        if self.read_start > 0 {
-            parts.push(format!("{}{}", self.read_start, clip_char));
-        }
-        parts.push(self.alignment.summary_cigar_string());
-        if self.read_end < read_length {
-            parts.push(format!("{}{}", read_length - self.read_end, clip_char));
-        }
-        parts.join("")
+        self.clipped_cigar_string(read_length, soft_clip, self.alignment.summary_cigar_string())
     }
 }
 
@@ -1072,5 +1085,58 @@ mod tests {
         assert_eq!(rs, 301); // rhs.ref_end = 291 + 10, unchanged by trim
         assert_eq!(re, 301); // lhs.ref_start=300 + trim=1 → 301
         assert_eq!(re as isize - rs as isize, 0); // zero gap after trim
+    }
+
+    #[test]
+    fn primary_soft_clipped_with_whole_read_supplementary_hard_clipped() {
+        use super::{AlignedSegment, Alignment, Kind};
+        let reference = crate::reference::InMemoryReference::load("tests/data/hox.fa", false).unwrap();
+        let query = b"AACCGGTTAC";
+        let qual = b"ABCDEFGHIJ";
+        // (CIGAR ops, SEQ) for read bases 3..8 aligned on each strand.
+        let record = |is_reverse: bool, is_supplementary: bool| {
+            let segment = AlignedSegment {
+                chrom_id: 0,
+                read_start: 3,
+                read_end: 8,
+                ref_start: 100,
+                ref_end: 105,
+                is_reverse,
+                alignment: Alignment::from_perfect_match(5),
+            };
+            let rec = segment.to_record("r", query, qual, vec![], 60, is_supplementary, false, &reference);
+            let ops: Vec<(Kind, usize)> = rec.cigar().as_ref().iter().map(|op| (op.kind(), op.len())).collect();
+            (ops, rec.sequence().as_ref().to_vec())
+        };
+        let s = Kind::SoftClip;
+        let h = Kind::HardClip;
+        let m = Kind::SequenceMatch;
+
+        assert_eq!(record(false, false), (vec![(s, 3), (m, 5), (s, 2)], b"AACCGGTTAC".to_vec()));
+        assert_eq!(record(true, false), (vec![(s, 2), (m, 5), (s, 3)], b"GTAACCGGTT".to_vec()));
+        assert_eq!(record(false, true), (vec![(h, 3), (m, 5), (h, 2)], b"CGGTT".to_vec()));
+        assert_eq!(record(true, true), (vec![(h, 2), (m, 5), (h, 3)], b"AACCG".to_vec()));
+    }
+
+    #[test]
+    fn sa_entry_matches_its_record() {
+        use super::{AlignedSegment, Alignment};
+        let reference = crate::reference::InMemoryReference::load("tests/data/hox.fa", false).unwrap();
+        let chrom = reference.chrom_name(0).to_string();
+        // Read bases 3..8 of a 10 bp read, at 0-based reference 100..105.
+        let segment = |is_reverse: bool| AlignedSegment {
+            chrom_id: 0,
+            read_start: 3,
+            read_end: 8,
+            ref_start: 100,
+            ref_end: 105,
+            is_reverse,
+            alignment: Alignment::from_perfect_match(5),
+        };
+        // The record's POS is 101, and a reverse-strand record's clips are
+        // swapped (2 leading, 3 trailing), as its own CIGAR has them.
+        assert_eq!(segment(false).sa_tag_value(10, 60, true, &reference), format!("{chrom},101,+,3S5M2S,60,0"));
+        assert_eq!(segment(true).sa_tag_value(10, 60, true, &reference), format!("{chrom},101,-,2S5M3S,60,0"));
+        assert_eq!(segment(true).sa_tag_value(10, 60, false, &reference), format!("{chrom},101,-,2H5M3H,60,0"));
     }
 }
