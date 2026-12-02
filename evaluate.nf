@@ -260,7 +260,10 @@ process PREPARE_READS {
     storeDir "${params.reads_store}"
 
     input:
-    tuple val(meta), path(reads)
+    // Staged in a subdirectory: the staged input is a symlink to the original,
+    // so if it shared the output's name (sample X given as X.fastq.gz) the
+    // output redirect would truncate the original through it.
+    tuple val(meta), path(reads, stageAs: 'input/*')
 
     output:
     tuple val(meta), path("${meta.id}.fastq.gz"), path("${meta.id}.fastq.gz.gzi"), emit: fastq
@@ -273,7 +276,9 @@ process PREPARE_READS {
     """
     set -o pipefail
     ${source} \\
-        | bgzip -@ ${task.cpus} -l 9 -i -I ${meta.id}.fastq.gz.gzi > ${meta.id}.fastq.gz
+        | bgzip -@ ${task.cpus} -l 9 -i -I tmp.fastq.gz.gzi > tmp.fastq.gz
+    mv tmp.fastq.gz.gzi ${meta.id}.fastq.gz.gzi
+    mv tmp.fastq.gz ${meta.id}.fastq.gz
     """
 
     stub:
@@ -701,7 +706,14 @@ workflow {
         ready: gzi
         convert: true
     }
-    PREPARE_READS(reads_in.convert.map { meta, reads, _gzi -> [ meta, reads ] })
+    PREPARE_READS(reads_in.convert.map { meta, reads, _gzi ->
+        // storeDir would move the converted file over the input itself
+        def target = file("${params.reads_store}/${meta.id}.fastq.gz")
+        if (target.exists() && reads.toRealPath() == target.toRealPath())
+            error "Reads for ${meta.id} (${reads}) are where PREPARE_READS would write its output; " +
+                  "move them, or set --reads_store to another directory"
+        [ meta, reads ]
+    })
     fastqs = reads_in.ready.mix(PREPARE_READS.out.fastq)   // [meta, fastq, gzi]
     READ_CHUNKS(fastqs.map { meta, fq, _gzi -> [ meta, fq ] })
     chunks = READ_CHUNKS.out.chunks
