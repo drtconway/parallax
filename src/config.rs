@@ -459,6 +459,13 @@ pub struct ChainingConfig {
     #[config(default = 120)]
     pub max_bridge: usize,
 
+    /// Shortest record (bp of read) emitted.  A shorter piece of the
+    /// explanation is dropped: its neighbours are joined by gap alignment if
+    /// their diagonals are related (see `max_bridge`), and split otherwise,
+    /// leaving its bases clipped.
+    #[config(default = 100)]
+    pub min_segment_len: usize,
+
     /// Prior on the number of distinct loci a read draws on: the k-th locus
     /// costs locus_bits * (k - 1) bits, so a read is explained by many loci
     /// only on strong evidence.  0 disables the prior.

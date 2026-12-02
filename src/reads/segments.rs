@@ -685,6 +685,11 @@ impl BitsChainer {
 
         let (max_gap, max_bridge) = (cfg.gap_align_max as i64, cfg.max_bridge as i64);
         let chain = inline_tandem_copies(&chain, &self.ext, max_gap, max_bridge);
+        let chain =
+            drop_short_records(&chain, &self.ext, max_gap, max_bridge, cfg.min_segment_len as i64);
+        if chain.is_empty() {
+            return None;
+        }
         let edge_type = chain
             .windows(2)
             .map(|w| bits_edge_type(&self.ext[w[0]], &self.ext[w[1]], max_gap, max_bridge))
@@ -1092,6 +1097,35 @@ fn inline_tandem_copies(
             && bits_edge_type(lhs, &ext[chain[next]], max_gap, max_bridge)
                 == EdgeType::Continuation;
         i = if bridged { next } else { i + 1 };
+    }
+    kept
+}
+
+/// Drop runs of chain seeds that would be emitted as one record (seeds joined
+/// by Continuation edges) spanning fewer than `min_len` read bases: too short
+/// to place reliably.  The records either side of a dropped one are joined if
+/// their diagonals are related (a Continuation edge, bridged by gap
+/// alignment), and split otherwise, leaving the dropped bases clipped.
+/// Dropping a record can only merge others, so one pass suffices.
+fn drop_short_records(
+    chain: &[usize],
+    ext: &[Extended],
+    max_gap: i64,
+    max_bridge: i64,
+    min_len: i64,
+) -> Vec<usize> {
+    let mut kept = Vec::with_capacity(chain.len());
+    let mut start = 0;
+    for end in 1..=chain.len() {
+        let record_ends = end == chain.len()
+            || bits_edge_type(&ext[chain[end - 1]], &ext[chain[end]], max_gap, max_bridge)
+                != EdgeType::Continuation;
+        if record_ends {
+            if ext[chain[end - 1]].read_end - ext[chain[start]].read_start >= min_len {
+                kept.extend_from_slice(&chain[start..end]);
+            }
+            start = end;
+        }
     }
     kept
 }
@@ -2241,9 +2275,10 @@ mod tests {
             chain.chain.iter().map(|&i| compounds[i].chrom_id()).collect()
         };
 
-        // Without the prior, each piece pays for its own jump and the spray wins.
+        // Without the prior, each piece pays for its own jump and the spray
+        // wins (its 60 bp pieces kept as records to show it).
         let cfg = ChainingConfig::builder().load().unwrap();
-        let no_prior = ChainingConfig { locus_bits: 0.0, ..cfg.clone() };
+        let no_prior = ChainingConfig { locus_bits: 0.0, min_segment_len: 0, ..cfg.clone() };
         assert!(chroms(&no_prior).len() > 2);
         // With it, the read is explained by its one locus.
         assert_eq!(chroms(&cfg), vec![0, 0]);
@@ -2290,6 +2325,70 @@ mod tests {
         // ...but the gap needing the long deletion could never win, so it is
         // never aligned.
         assert_eq!(aligned, vec![(100, 160)]);
+    }
+
+    #[test]
+    fn bits_short_record_dropped_from_large_insertion() {
+        let k = 20;
+        let mut atoms = vec![];
+        // Read 0..500 and 872..1372 flank a 372 bp insertion; a 22 bp exact
+        // match inside the insertion, read 600..622, sits between them on a
+        // diagonal 186 bp from each flank's.
+        for r in (0..500).step_by(20) {
+            atoms.push(make_seed(r, 1000 + r, 0, k));
+        }
+        for r in (872..1372).step_by(20) {
+            atoms.push(make_seed(r, 628 + r, 0, k));
+        }
+        atoms.push(make_seed(600, 1414, 0, k));
+        atoms.push(make_seed(602, 1416, 0, k));
+        let collection = SeedCollection::new(k, atoms);
+        let compounds = collection.compound_seeds();
+        let cfg = ChainingConfig::builder().load().unwrap();
+        let reads = |cfg: &ChainingConfig| {
+            let chain = chain_bits(&compounds, k, cfg, |_, _, _, _, _, _| None).unwrap();
+            let reads: Vec<(u32, u32)> = chain
+                .chain
+                .iter()
+                .map(|&i| (compounds[i].read_start(), compounds[i].read_end(k)))
+                .collect();
+            (reads, chain.edge_type)
+        };
+
+        // The DP explains the 22 bases with their own record...
+        let unfiltered = ChainingConfig { min_segment_len: 0, ..cfg.clone() };
+        assert_eq!(reads(&unfiltered).0, vec![(0, 500), (600, 622), (872, 1372)]);
+        // ...which is dropped, leaving the flanks split across the insertion.
+        assert_eq!(reads(&cfg), (vec![(0, 500), (872, 1372)], vec![EdgeType::SvBreak]));
+    }
+
+    #[test]
+    fn short_record_between_related_flanks_is_bridged() {
+        let k = 20;
+        // Read 0..500 and 700..1200 on diagonals 30 bp apart (a deletion),
+        // with a 40 bp piece on another chromosome between them.
+        let mut atoms = vec![];
+        for r in (0..500).step_by(20) {
+            atoms.push(make_seed(r, 1000 + r, 0, k));
+        }
+        for r in (600..640).step_by(20) {
+            atoms.push(make_seed(r, 50_000 + r, 1, k));
+        }
+        for r in (700..1200).step_by(20) {
+            atoms.push(make_seed(r, 1030 + r, 0, k));
+        }
+        let collection = SeedCollection::new(k, atoms);
+        let compounds = collection.compound_seeds();
+        let ext: Vec<Extended> = compounds.iter().map(|s| Extended::new(s, k)).collect();
+        let mut chain: Vec<usize> = (0..compounds.len()).collect();
+        chain.sort_by_key(|&i| compounds[i].read_start());
+        assert_eq!(chain.len(), 3);
+
+        let kept = drop_short_records(&chain, &ext, 2000, 120, 100);
+        assert_eq!(kept, vec![chain[0], chain[2]]);
+        assert_eq!(bits_edge_type(&ext[chain[0]], &ext[chain[2]], 2000, 120), EdgeType::Continuation);
+        // Without the minimum the piece stays, as its own record.
+        assert_eq!(drop_short_records(&chain, &ext, 2000, 120, 0), chain);
     }
 
     #[test]
@@ -2410,7 +2509,8 @@ mod tests {
         for r in [500, 520, 540, 560, 570] {
             atoms.push(make_seed(r, 50_000 + r, 1, 20));
         }
-        let cfg = ChainingConfig::builder().load().unwrap();
+        // Keep the 90 bp excursion as a record (min_segment_len would drop it).
+        let cfg = ChainingConfig { min_segment_len: 0, ..ChainingConfig::builder().load().unwrap() };
         let mapqs = record_mapqs(atoms, &cfg);
         let chroms: Vec<u32> = mapqs.iter().map(|m| m.0).collect();
         assert_eq!(chroms, vec![0, 1, 0]);
