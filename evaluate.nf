@@ -20,7 +20,11 @@
 //       --hg38 hg38.fa --chm13 chm13v2.fa [--hg38_index dir] [--chm13_index dir] \
 //       [--tandem_hg38 trf.bed] [--tandem_chm13 trf.bed]
 //
-// Samplesheet columns: sample,fastq,platform[,parallax_config][,clair3_model]
+// Samplesheet columns: sample,reads,platform[,parallax_config][,clair3_model]
+// (the reads column may also be called fastq).  reads is a FASTQ (plain, gzip
+// or BGZF) or a BAM/CRAM.  Alignment jobs read their chunks as byte ranges of an
+// indexed BGZF FASTQ: a FASTQ with a .gzi index beside it is used in place;
+// anything else is first converted into ${params.reads_store} (see PREPARE_READS).
 // platform is HIFI, ONT or ONT_HQ (selects the minimap2 preset and Clair3
 // platform).  clair3_model overrides the platform's default model; it is the
 // name of a model packaged in the Clair3 container (/opt/models/<name>) or a
@@ -43,6 +47,7 @@ params.chm13            = null        // FASTA, uncompressed or bgzipped (.fai/.
 params.chm13_index      = null
 params.strat_chm13      = null
 params.index_store      = "${projectDir}/eval_indexes"  // where built indexes are kept
+params.reads_store      = "${projectDir}/eval_reads"    // where converted reads are kept
 params.subsample        = 0           // use only the first N reads of each set (0 = all)
 params.chunk_size       = 100000      // reads per alignment job
 params.fragment_lengths = '1000,3000,10000'  // '' to skip fragment invariance
@@ -125,6 +130,17 @@ def stem(meta) {
 
 def chunkKey(meta) {
     [ meta.id, meta.ref, meta.aligner, meta.chunk ]
+}
+
+// How a task reads its reads, as [pipe, input]: run "${pipe} tool ${input}".
+// An original-read chunk (meta.slice = [offset, length]) is its byte range of
+// the staged BGZF FASTQ, decompressed into the tool's stdin (reads is then
+// [fastq, gzi]); a variant read set is its own file.
+def readsInput(meta, reads) {
+    if (!meta.slice) return [ '', "${reads}" ]
+    def (offset, length) = meta.slice
+    def fastq = [ reads ].flatten()[0]
+    [ "bgzip -c -b ${offset} -s ${length} ${fastq} |", '/dev/stdin' ]
 }
 
 // ─── Processes ────────────────────────────────────────────────────────────
@@ -229,8 +245,50 @@ process MM2_INDEX {
     """
 }
 
-// Optionally subsample, then split into chunks of params.chunk_size reads.
-process PREP_READS {
+// An indexed BGZF FASTQ of a sample's reads, from a BAM/CRAM or from a FASTQ
+// that has no .gzi index.  From a BAM/CRAM each read is taken once, from its
+// primary record (secondary and supplementary records are dropped; samtools
+// reverse-complements reverse-strand records back to the read as sequenced) or
+// as an unmapped record.  A CRAM must be decodable without a --reference
+// argument (e.g. via REF_PATH/REF_CACHE or its embedded reference).
+// storeDir keeps the result out of work/ (safe from nextflow clean) and reuses
+// it whenever it exists: delete ${params.reads_store}/<sample>.* if the input
+// changes.
+process PREPARE_READS {
+    tag "${meta.id}"
+    label 'prepare'
+    storeDir "${params.reads_store}"
+
+    input:
+    tuple val(meta), path(reads)
+
+    output:
+    tuple val(meta), path("${meta.id}.fastq.gz"), path("${meta.id}.fastq.gz.gzi"), emit: fastq
+
+    script:
+    def name = reads.name.toLowerCase()
+    def source = name.endsWith('.bam') || name.endsWith('.cram')
+        ? "samtools fastq -@ ${task.cpus} -F 0x900 ${reads}"
+        : "gzip -cdf ${reads}"
+    """
+    set -o pipefail
+    ${source} \\
+        | bgzip -@ ${task.cpus} -l 9 -i -I ${meta.id}.fastq.gz.gzi > ${meta.id}.fastq.gz
+    """
+
+    stub:
+    """
+    echo -n | bgzip > ${meta.id}.fastq.gz
+    touch ${meta.id}.fastq.gz.gzi
+    """
+}
+
+// Chunks of params.chunk_size reads (of the first params.subsample reads, if
+// set) as byte ranges of the decompressed FASTQ: one line per chunk,
+// <chunk number><TAB><offset><TAB><length>.  Each task that reads a chunk
+// decompresses only its range from the BGZF FASTQ (see readsInput), so the reads
+// are never copied.  Assumes four-line records with LF line endings.
+process READ_CHUNKS {
     tag "${meta.id}"
     label 'small'
 
@@ -238,28 +296,28 @@ process PREP_READS {
     tuple val(meta), path(fastq)
 
     output:
-    tuple val(meta), path("${meta.id}.chunk*.fq.gz"), emit: chunks
+    tuple val(meta), path("${meta.id}.chunks.tsv"), emit: chunks
 
     script:
     """
-    gzip -cdf ${fastq} | awk -v n=${params.chunk_size} -v max=${params.subsample} -v p="${meta.id}" '
-        BEGIN { cur = -1 }
-        NR % 4 == 1 {
-            r++
-            if (max > 0 && r > max) exit
-            c = int((r - 1) / n)
-            if (c != cur) {
-                if (out != "") close(out)
-                cur = c
-                out = sprintf("gzip -1 > %s.chunk%04d.fq.gz", p, c)
+    set -o pipefail
+    # awk stops reading early when subsampling, so allow bgzip to die of SIGPIPE
+    { bgzip -@ ${task.cpus} -dc ${fastq} || [ \$? -eq 141 ]; } \\
+        | LC_ALL=C awk -v n=${params.chunk_size} -v max=${params.subsample} '
+            BEGIN { start = 0 }
+            NR % 4 == 1 {
+                if (max > 0 && r == max) exit
+                if (r > 0 && r % n == 0) { printf "%04d\\t%d\\t%d\\n", c++, start, b - start; start = b }
+                r++
             }
-        }
-        { print | out }'
+            { b += length(\$0) + 1 }
+            END { if (b > start) printf "%04d\\t%d\\t%d\\n", c, start, b - start }' \\
+        > ${meta.id}.chunks.tsv
     """
 
     stub:
     """
-    touch ${meta.id}.chunk0000.fq.gz ${meta.id}.chunk0001.fq.gz
+    printf '0000\\t0\\t100\\n0001\\t100\\t100\\n' > ${meta.id}.chunks.tsv
     """
 }
 
@@ -278,9 +336,11 @@ process MAKE_VARIANTS {
     script:
     def rc_flag = isTrue(params.rc) ? "--rc variants/rc.fq.gz" : ''
     def frag_flags = fragmentLengths().collect { "--frag ${it}:variants/frag${it}.fq.gz" }.join(' ')
+    def (pipe, input) = readsInput(meta, reads)
     """
+    set -o pipefail
     mkdir variants
-    ${python3} eval_scripts/make_variants.py ${reads} ${rc_flag} ${frag_flags}
+    ${pipe} ${python3} eval_scripts/make_variants.py ${input} ${rc_flag} ${frag_flags}
     """
 
     stub:
@@ -305,10 +365,12 @@ process ALIGN_PARALLAX {
 
     script:
     def config_flag = config ? "-c ${config}" : ''
+    def (pipe, input) = readsInput(meta, reads)
     """
-    ${parallax} align2 \\
+    set -o pipefail
+    ${pipe} ${parallax} align2 \\
         ${fasta} \\
-        ${reads} \\
+        ${input} \\
         -x ${index_dir} \\
         -p \\
         ${config_flag} \\
@@ -334,8 +396,10 @@ process ALIGN_MINIMAP2 {
     tuple val(meta), path("${stem(meta)}.${meta.chunk}.${meta.variant}.bam"), emit: bam
 
     script:
+    def (pipe, input) = readsInput(meta, reads)
     """
-    minimap2 -a -x ${meta.preset} ${params.minimap2_args} -t ${task.cpus} ${mmi} ${reads} \\
+    set -o pipefail
+    ${pipe} minimap2 -a -x ${meta.preset} ${params.minimap2_args} -t ${task.cpus} ${mmi} ${input} \\
         | samtools view -b -o ${stem(meta)}.${meta.chunk}.${meta.variant}.bam -
     """
 
@@ -575,7 +639,13 @@ def parseSamplesheet(csv) {
                 parallax_config: row.parallax_config ?: null,
                 clair3_model: row.clair3_model ?: null,
             ]
-            [ meta, file(row.fastq, checkIfExists: true) ]
+            def path = row.reads ?: row.fastq
+            if (!path) error "No reads for ${row.sample}: give a reads (or fastq) column"
+            def reads = file(path, checkIfExists: true)
+            // An indexed BGZF FASTQ is used in place; anything else is converted
+            def gzi = file("${path}.gzi")
+            def ready = gzi.exists() && !(reads.name.toLowerCase() ==~ /.*\.(bam|cram)$/)
+            [ meta, reads, ready ? gzi : null ]
         }
 }
 
@@ -624,25 +694,36 @@ workflow {
         .map { id, _fa, idx -> [ id, file(resolveIndexDir(idx), type: 'dir') ] }
         .mix(BUILD_INDEX.out.index)
 
-    // Reads, chunked: [meta + chunk + variant, fastq]
+    // Reads, chunked: [meta + chunk + variant (+ slice), reads], where the reads
+    // of an original chunk are the whole [fastq, gzi] and meta.slice its byte range
     samples = parseSamplesheet(params.samplesheet)
-    PREP_READS(samples)
-    chunks = PREP_READS.out.chunks
-        .transpose()
-        .map { meta, fq -> [ meta + [ chunk: fq.name.tokenize('.')[1], variant: 'orig' ], fq ] }
+    reads_in = samples.branch { _meta, _reads, gzi ->
+        ready: gzi
+        convert: true
+    }
+    PREPARE_READS(reads_in.convert.map { meta, reads, _gzi -> [ meta, reads ] })
+    fastqs = reads_in.ready.mix(PREPARE_READS.out.fastq)   // [meta, fastq, gzi]
+    READ_CHUNKS(fastqs.map { meta, fq, _gzi -> [ meta, fq ] })
+    chunks = READ_CHUNKS.out.chunks
+        .splitCsv(sep: '\t', elem: 1)
+        .map { meta, row ->
+            [ meta.id, meta + [ chunk: "chunk${row[0]}", variant: 'orig', slice: [ row[1] as long, row[2] as long ] ] ]
+        }
+        .combine(fastqs.map { meta, fq, gzi -> [ meta.id, [ fq, gzi ] ] }, by: 0)
+        .map { _id, meta, reads -> [ meta, reads ] }
 
     if (isTrue(params.rc) || fragmentLengths()) {
         MAKE_VARIANTS(chunks, python3, eval_scripts)
         variant_reads = MAKE_VARIANTS.out.variants
             .transpose()
-            .map { meta, fq -> [ meta + [ variant: fq.name.tokenize('.')[0] ], fq ] }
+            .map { meta, fq -> [ meta + [ variant: fq.name.tokenize('.')[0], slice: null ], fq ] }
     } else {
         variant_reads = channel.empty()
     }
     all_reads = chunks.mix(variant_reads)
 
     // minimap2 indexes, one per reference x preset in use
-    presets = samples.map { meta, _fq -> meta.preset }.unique()
+    presets = samples.map { meta, _fq, _gzi -> meta.preset }.unique()
     MM2_INDEX(ref_ch.map { id, fa, _fai -> [ id, fa ] }.combine(presets).map { id, fa, preset -> [ id, preset, fa ] })
 
     // ── Alignment ──
